@@ -1,0 +1,114 @@
+// Author: Etienne Izoard (2356505)
+//
+// Prepare indirect scheduling for interact.comp.
+//
+// Goal: avoid launching one interact workgroup per cell (512 workgroups for GRID_DIM=8)
+// when most cells are empty or when some cells contain many particles.
+//
+// We compute, for each cell, how many *output chunks* of size OUT_WG are needed:
+//    chunkCount[cell] = ceil(gCellCount[cell] / OUT_WG)
+// Then we compute an exclusive prefix sum over chunkCount to get gCellChunkOffset.
+// TotalChunks = gCellChunkOffset[numCells].
+//
+// interact.comp is then dispatched indirectly with x=TotalChunks workgroups.
+// Each workgroup maps chunkId -> cellId via a precomputed lookup table and
+// updates exactly one OUT_WG-sized chunk of particles from that cell.
+//
+// This mirrors the "compact work" story from A3: compute work list, then run
+// the expensive kernel only for non-empty work items.
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Actual number of grid cells (specialization constant index 1)
+layout(constant_id = 1) const uint NUM_CELLS = 512u;
+
+// Inputs from the neighbour search pipeline
+layout(binding = 8) readonly buffer CellCount { uint gCellCount[]; };
+
+// Output: exclusive prefix sum of per-cell chunk counts (length NUM_CELLS+1).
+layout(binding = 18) buffer CellChunkOffset { uint gCellChunkOffset[]; };
+
+// Output: vk::DispatchIndirectCommand for interact (x,y,z uint32).
+layout(binding = 19) buffer InteractDispatch { uint gInteractDispatch[]; };
+
+// Output: chunkId -> cellId lookup table (length >= totalChunks).
+layout(binding = 20) buffer ChunkToCell { uint gChunkToCell[]; };
+
+// Shared scratch for Blelloch scan. We size this for up to 1024 threads/cells.
+shared uint sScan[1024];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint N   = gl_WorkGroupSize.x; // must be a power of two <= 1024
+
+    // How many output particles each interact workgroup processes.
+    // interact.comp is pinned to 256 threads in particles.cpp.
+    const uint OUT_WG = 256u;
+
+    // Load per-cell chunk counts into shared memory (pad with zeros beyond NUM_CELLS).
+    uint v = 0u;
+    if (tid < NUM_CELLS) {
+        const uint c = gCellCount[tid];
+        v = (c + OUT_WG - 1u) / OUT_WG;
+    }
+    sScan[tid] = v;
+    barrier();
+
+    // Blelloch exclusive scan over N elements (N is a power of two).
+    // Up-sweep (reduce)
+    for (uint offset = 1u; offset < N; offset <<= 1u) {
+        uint idx = ((tid + 1u) * offset * 2u) - 1u;
+        if (idx < N) {
+            sScan[idx] += sScan[idx - offset];
+        }
+        barrier();
+    }
+
+    // Save total and clear the last element for exclusive scan.
+    uint total = 0u;
+    if (tid == 0u) {
+        total = sScan[N - 1u];
+        sScan[N - 1u] = 0u;
+    }
+    barrier();
+
+    // Down-sweep
+    for (uint offset = (N >> 1u); offset > 0u; offset >>= 1u) {
+        uint idx = ((tid + 1u) * offset * 2u) - 1u;
+        if (idx < N) {
+            uint t = sScan[idx - offset];
+            sScan[idx - offset] = sScan[idx];
+            sScan[idx] += t;
+        }
+        barrier();
+    }
+
+    // Write results for valid cells.
+    if (tid < NUM_CELLS) {
+        gCellChunkOffset[tid] = sScan[tid];
+    }
+
+    // Write final total + indirect dispatch command.
+    if (tid == 0u) {
+        // total chunks is exclusive scan end = prefix at N, but only NUM_CELLS are valid.
+        // Since we padded zeros, total at N is still correct.
+        gCellChunkOffset[NUM_CELLS] = total;
+
+        // vk::DispatchIndirectCommand { uint32 x; uint32 y; uint32 z; }
+        gInteractDispatch[0] = total;
+        gInteractDispatch[1] = 1u;
+        gInteractDispatch[2] = 1u;
+    }
+
+    // Build chunkId -> cellId lookup (gChunkToCell).
+    // This avoids a binary search per workgroup in interact.comp.
+    if (tid < NUM_CELLS) {
+        const uint c = gCellCount[tid];
+        const uint chunkCount = (c + OUT_WG - 1u) / OUT_WG;
+        const uint base = sScan[tid]; // exclusive prefix sum (chunk offset)
+        for (uint k = 0u; k < chunkCount; ++k) {
+            gChunkToCell[base + k] = tid;
+        }
+    }
+}

@@ -1,0 +1,101 @@
+// Author: Etienne Izoard (2356505)
+//
+// Reorder pre-pass: compute per-workgroup, per-cell exclusive offsets.
+//
+// Input:  groupCounts in gReorderScratch[0 .. numGroups*numCells)
+// Output: groupOffsets in gReorderScratch[numGroups*numCells .. 2*numGroups*numCells)
+//
+// Dispatch: one workgroup per cell (numCells workgroups).
+// Each workgroup scans the counts over all particle-chunks (workgroups from reorder_hist.comp)
+// in fixed-size tiles of WG (specialised local_size_x, expected 256).
+
+#version 450
+
+const uint NUM_BANKS = 32u;
+#define CONFLICT_FREE_OFFSET(i) ((i) / NUM_BANKS)
+#define PADDED_INDEX(i) ((i) + CONFLICT_FREE_OFFSET(i))
+
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 1) const int numGroups = 0; // number of particle workgroups (dx)
+layout(constant_id = 2) const int numCells  = 512; // 8^3
+
+layout(binding = 10) buffer ReorderScratch { uint gReorderScratch[]; };
+
+shared uint sTemp[264]; // 256 + 8 padding (conflict-free)
+shared uint sRunning;
+shared uint sChunkSum;
+
+void blellochExclusiveScan(uint lid, uint wg) {
+    // Up-sweep
+    for (uint offset = 1u; offset < wg; offset <<= 1u) {
+        uint idx = (lid + 1u) * offset * 2u - 1u;
+        barrier();
+        if (idx < wg) {
+            sTemp[PADDED_INDEX(idx)] += sTemp[PADDED_INDEX(idx - offset)];
+        }
+    }
+
+    // Down-sweep
+    barrier();
+    if (lid == 0u) {
+        sTemp[PADDED_INDEX(wg - 1u)] = 0u;
+    }
+    for (uint offset = (wg >> 1u); offset > 0u; offset >>= 1u) {
+        uint idx = (lid + 1u) * offset * 2u - 1u;
+        barrier();
+        if (idx < wg) {
+            uint t = sTemp[PADDED_INDEX(idx - offset)];
+            sTemp[PADDED_INDEX(idx - offset)] = sTemp[PADDED_INDEX(idx)];
+            sTemp[PADDED_INDEX(idx)] += t;
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupSize.x; // should be 256
+    uint cellId = gl_WorkGroupID.x;
+
+    if (lid == 0u) {
+        sRunning = 0u;
+    }
+    barrier();
+
+    uint numCellsU  = uint(numCells);
+    uint numGroupsU = uint(numGroups);
+    uint baseOffsets = numGroupsU * numCellsU;
+
+    // Scan groups in tiles of size wg
+    for (uint baseGroup = 0u; baseGroup < numGroupsU; baseGroup += wg) {
+        uint g = baseGroup + lid;
+        uint count = 0u;
+        if (g < numGroupsU) {
+            count = gReorderScratch[g * numCellsU + cellId];
+        }
+
+        sTemp[PADDED_INDEX(lid)] = count;
+        barrier();
+
+        // Exclusive scan over this tile
+        blellochExclusiveScan(lid, wg);
+
+        // Write tile offsets with running prefix from previous tiles
+        uint running = sRunning;
+        if (g < numGroupsU) {
+            gReorderScratch[baseOffsets + g * numCellsU + cellId] = running + sTemp[PADDED_INDEX(lid)];
+        }
+
+        // Update running sum by adding the total count in this tile
+        if (lid == (wg - 1u)) {
+            sChunkSum = sTemp[PADDED_INDEX(wg - 1u)] + count;
+        }
+        barrier();
+        if (lid == 0u) {
+            sRunning += sChunkSum;
+        }
+        barrier();
+    }
+}

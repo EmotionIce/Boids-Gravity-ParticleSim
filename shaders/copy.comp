@@ -1,0 +1,38 @@
+// Author: Etienne Izoard (2356505)
+//
+// Copy the sorted particle arrays back into the unsorted storage buffers.
+//
+// After reordering and interaction updates, the sorted arrays hold the
+// complete particle state grouped by cell.  This shader copies the
+// sorted positions, velocities and species IDs back into gPosLife,
+// gVelMass and gSpecies so that the next frame starts from the updated
+// state.  All particles are marked alive.
+
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Number of particles (specialisation constant index 1)
+layout(constant_id = 1) const int nParticles = 0;
+
+// Sorted particle state
+layout(binding = 11) buffer SortedPos { vec4 gSortedPos[]; };
+layout(binding = 12) buffer SortedVel { vec4 gSortedVel[]; };
+layout(binding = 13) buffer SortedSpecies { uint gSortedSpecies[]; };
+
+// Destination buffers
+layout(binding = 1) buffer PosLife { vec4 gPosLife[]; };
+layout(binding = 2) buffer VelMass { vec4 gVelMass[]; };
+layout(binding = 7) buffer Species { uint gSpecies[]; };
+layout(binding = 0) buffer Alive { uint gAlive[]; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= uint(nParticles)) {
+        return;
+    }
+    gPosLife[id] = gSortedPos[id];
+    gVelMass[id] = gSortedVel[id];
+    gSpecies[id] = gSortedSpecies[id];
+    gAlive[id] = 1u;
+}

@@ -1,0 +1,109 @@
+// Author: Etienne Izoard (2356505)
+//
+// Count particles per spatial hash grid cell.
+//
+// A naive histogram would do a global atomicAdd for every particle.
+// That gets very contended when numBins (gridDim^3) is small compared to the
+// number of threads/particles.
+//
+// Lecture A3-style optimization:
+//   1) Build a workgroup-local histogram in shared memory (hashed table).
+//   2) Merge once per *unique bin* in the workgroup into the global histogram.
+// This makes global atomics scale with "unique bins per workgroup" instead of "particles".
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Number of particles in the simulation (specialization constant index 1)
+layout(constant_id = 1) const int nParticles = 0;
+// Grid resolution along each axis (specialization constant index 2)
+layout(constant_id = 2) const int gridDim = 16;
+
+// Particle positions (ping-pong buffer). This pass reads the active range [0 .. nParticles-1].
+layout(binding = 1) buffer PosLife { vec4 gPosLife[]; };
+
+// Output: per-cell particle counts (global histogram). The buffer must be zeroed before dispatch.
+layout(binding = 8) buffer CellCount { uint gCellCount[]; };
+
+// --- Workgroup-local hashed histogram (shared memory) -------------------------
+//
+// Fixed-size open-addressing table in shared memory.
+// Keys store binId (cellID), values store counts.
+//
+// If the table gets too full or probe limit is hit, we fall back to the global atomic
+// for that particle to preserve correctness.
+//
+// HIST_SIZE should be a power-of-two to allow a cheap masking wraparound.
+const uint HIST_SIZE   = 2048u;
+const uint HIST_MASK   = HIST_SIZE - 1u;
+const uint EMPTY_KEY   = 0xFFFFFFFFu;
+const uint MAX_PROBES  = 16u;
+
+shared uint localKey[HIST_SIZE];
+shared uint localVal[HIST_SIZE];
+
+// Simple multiplicative hash; good enough for distributing consecutive binIds.
+uint hashBin(uint binId) {
+    return binId * 2654435761u;
+}
+
+// Insert / increment binId in the local histogram.
+// Returns true if handled locally, false if caller should fall back to global atomic.
+bool localHistAdd(uint binId) {
+    uint h = hashBin(binId) & HIST_MASK;
+    for (uint p = 0u; p < MAX_PROBES; ++p) {
+        uint idx = (h + p) & HIST_MASK;
+
+        // Try to claim an empty slot for this key.
+        uint prev = atomicCompSwap(localKey[idx], EMPTY_KEY, binId);
+
+        // Either we inserted into an empty slot, or the slot already holds our key.
+        if (prev == EMPTY_KEY || prev == binId) {
+            atomicAdd(localVal[idx], 1u);
+            return true;
+        }
+    }
+    return false;
+}
+
+void main() {
+    const uint lid   = gl_LocalInvocationID.x;
+    const uint lsize = gl_WorkGroupSize.x;
+
+    // 1) Init shared table.
+    for (uint i = lid; i < HIST_SIZE; i += lsize) {
+        localKey[i] = EMPTY_KEY;
+        localVal[i] = 0u;
+    }
+    barrier();
+
+    // 2) Each invocation handles one particle.
+    uint id = gl_GlobalInvocationID.x;
+    if (id < uint(nParticles)) {
+        const uint numBins = uint(gridDim) * uint(gridDim) * uint(gridDim);
+
+        vec3 pos = gPosLife[id].xyz;
+        pos = clamp(pos, vec3(0.0), vec3(1.0) - vec3(1e-6));
+
+        ivec3 cell = ivec3(floor(pos * float(gridDim)));
+        uint binId = uint((cell.z * gridDim + cell.y) * gridDim + cell.x);
+
+        // Safety: if gridDim changes but buffers aren't resized accordingly.
+        if (binId < numBins) {
+            // Try local aggregation; fall back to global atomic on heavy collision/overflow.
+            if (!localHistAdd(binId)) {
+                atomicAdd(gCellCount[binId], 1u);
+            }
+        }
+    }
+
+    // 3) Merge local histogram into the global histogram.
+    barrier();
+    for (uint i = lid; i < HIST_SIZE; i += lsize) {
+        uint key = localKey[i];
+        uint val = localVal[i];
+        if (key != EMPTY_KEY && val != 0u) {
+            atomicAdd(gCellCount[key], val);
+        }
+    }
+}

@@ -1,0 +1,74 @@
+// Author: Etienne Izoard (2356505)
+//
+// Scan (exclusive prefix sum) over the per-block sums produced by scan.comp.
+//
+// Input : gScanBlockSums[0..numBlocks)
+// Output: gScanBlockOffsets[0..numBlocks)
+//         where gScanBlockOffsets[b] = sum_{k < b} gScanBlockSums[k]
+//
+// This is intended as the "second phase" for arrays larger than
+// 2*local_size_x in scan.comp.
+//
+// IMPORTANT: This shader scans the entire block-sums array in a single
+// workgroup and therefore assumes numBlocks <= 2*local_size_x (here: 512).
+// For the typical grid sizes in this project (e.g. 8^3, 16^3, 32^3, 64^3)
+// this holds when scan.comp uses local_size_x = 256.
+
+#version 450
+
+const uint NUM_BANKS = 32u;
+#define CONFLICT_FREE_OFFSET(i) ((i) / NUM_BANKS)
+#define PADDED_INDEX(i) ((i) + CONFLICT_FREE_OFFSET(i))
+
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Total number of blocks (specialisation constant index 0).
+layout(constant_id = 0) const int numBlocks = 0;
+
+layout(binding = 16) buffer ScanBlockSums    { uint gScanBlockSums[]; };
+layout(binding = 17) buffer ScanBlockOffsets { uint gScanBlockOffsets[]; };
+
+shared uint sData[528]; // 512 + 16 padding (conflict-free)
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint WG  = gl_WorkGroupSize.x;
+
+    const uint i0 = tid;
+    const uint i1 = tid + WG;
+
+    sData[PADDED_INDEX(tid)]      = (i0 < uint(numBlocks)) ? gScanBlockSums[i0] : 0u;
+    sData[PADDED_INDEX(tid + WG)] = (i1 < uint(numBlocks)) ? gScanBlockSums[i1] : 0u;
+    barrier();
+
+    // Up-sweep
+    for (uint stride = 1u; stride < 2u * WG; stride <<= 1u) {
+        uint idx = (tid + 1u) * stride * 2u - 1u;
+        if (idx < 2u * WG) {
+            sData[PADDED_INDEX(idx)] += sData[PADDED_INDEX(idx - stride)];
+        }
+        barrier();
+    }
+
+    // Exclusive
+    if (tid == 0u) {
+        sData[PADDED_INDEX(2u * WG - 1u)] = 0u;
+    }
+    barrier();
+
+    // Down-sweep
+    for (uint stride = WG; stride >= 1u; stride >>= 1u) {
+        uint idx = (tid + 1u) * stride * 2u - 1u;
+        if (idx < 2u * WG) {
+            uint t = sData[PADDED_INDEX(idx - stride)];
+            sData[PADDED_INDEX(idx - stride)] = sData[PADDED_INDEX(idx)];
+            sData[PADDED_INDEX(idx)] += t;
+        }
+        barrier();
+        if (stride == 1u) break;
+    }
+
+    if (i0 < uint(numBlocks)) gScanBlockOffsets[i0] = sData[PADDED_INDEX(tid)];
+    if (i1 < uint(numBlocks)) gScanBlockOffsets[i1] = sData[PADDED_INDEX(tid + WG)];
+}

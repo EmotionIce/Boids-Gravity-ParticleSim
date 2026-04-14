@@ -1,0 +1,90 @@
+// Author: Etienne Izoard (2356505)
+//
+// Reorder particles into a contiguous array grouped by grid cell.
+//
+// This implementation is designed to be robust and race-free:
+//   1) reorder_hist.comp computes per-workgroup, per-cell particle counts.
+//   2) reorder_groupscan.comp computes per-workgroup, per-cell exclusive offsets.
+//   3) This shader assigns each particle a unique local index inside its (workgroup, cell)
+//      bucket using a shared-memory cursor, and writes it to:
+//
+//      outIndex = gCellOffset[cell] + groupOffset[group,cell] + localOffset
+//
+// Notes:
+// - No global atomics are used.
+// - All workgroup barriers are uniform (no early returns before barrier()).
+
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Specialisation constants
+layout(constant_id = 1) const int nParticles = 0; // total particle count
+layout(constant_id = 2) const int gridDim    = 8; // grid resolution per axis
+layout(constant_id = 3) const int numGroups  = 0; // number of particle workgroups (dx)
+
+// Original particle state
+layout(binding = 1) buffer PosLife { vec4 gPosLife[]; };
+layout(binding = 2) buffer VelMass { vec4 gVelMass[]; };
+layout(binding = 7) buffer Species { uint gSpecies[]; };
+
+// Prefix sums per cell (exclusive)
+layout(binding = 9) buffer CellOffset { uint gCellOffset[]; };
+
+// Scratch buffer (binding 10) layout:
+//  [0 .. numGroups*numCells)                     : groupCounts (written by reorder_hist.comp)
+//  [numGroups*numCells .. 2*numGroups*numCells)  : groupOffsets (written by reorder_groupscan.comp)
+layout(binding = 10) buffer ReorderScratch { uint gReorderScratch[]; };
+
+// Sorted particle state
+layout(binding = 11) buffer SortedPos { vec4 gSortedPos[]; };
+layout(binding = 12) buffer SortedVel { vec4 gSortedVel[]; };
+layout(binding = 13) buffer SortedSpecies { uint gSortedSpecies[]; };
+
+const uint NUM_CELLS = 512u; // 8^3 (GRID_DIM is fixed to 8 in this project)
+
+shared uint sCellCursor[NUM_CELLS];
+
+uint computeCellId(vec3 p) {
+    // Clamp to [0,1) to avoid negative or out-of-range cell indices.
+    p = clamp(p, vec3(0.0), vec3(1.0) - vec3(1e-6));
+    ivec3 c = ivec3(floor(p * float(gridDim)));
+    return uint((c.z * gridDim + c.y) * gridDim + c.x);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupSize.x;
+    uint groupId = gl_WorkGroupID.x;
+
+    // Initialize shared per-cell cursors to zero.
+    for (uint i = lid; i < NUM_CELLS; i += wg) {
+        sCellCursor[i] = 0u;
+    }
+    barrier();
+
+    // Process this lane's particle (if it exists).
+    uint pid = groupId * wg + lid;
+    if (pid >= uint(nParticles)) {
+        return;
+    }
+
+    uint cellId = computeCellId(gPosLife[pid].xyz);
+
+    // Local offset within this (workgroup, cell) bucket.
+    uint localOffset = atomicAdd(sCellCursor[cellId], 1u);
+
+    // Global base offset for this workgroup+cell (computed in reorder_groupscan.comp).
+    uint numCellsU = NUM_CELLS;
+    uint baseOffsets = uint(numGroups) * numCellsU;
+    uint groupCellBase = gReorderScratch[baseOffsets + groupId * numCellsU + cellId];
+
+    uint outIndex = gCellOffset[cellId] + groupCellBase + localOffset;
+
+    // Scatter particle state (guard against any unexpected out-of-range index).
+    if (outIndex < uint(nParticles)) {
+        gSortedPos[outIndex] = gPosLife[pid];
+        gSortedVel[outIndex] = gVelMass[pid];
+        gSortedSpecies[outIndex] = gSpecies[pid];
+    }
+}

@@ -1,0 +1,89 @@
+// Author: Etienne Izoard (2356505)
+//
+// Parallel exclusive prefix sum (scan) over per-cell particle counts.
+//
+// Produces gCellOffset such that:
+//   gCellOffset[i] = sum_{j < i} gCellCount[j]
+//
+// Implementation:
+//  - Each workgroup scans 2 * local_size_x elements using Blelloch
+//    (up-sweep / down-sweep) in shared memory.
+//  - For arrays larger than 2 * local_size_x, each group writes its
+//    block sum to gScanBlockSums. A second pass scans those block sums
+//    (see scan_blocks.comp) and a third pass adds the scanned block
+//    offsets back to gCellOffset (see scan_add.comp).
+//
+// Buffers:
+//  - gCellCount (binding 8): per-cell particle counts.
+//  - gCellOffset (binding 9): exclusive prefix sums (cell offsets).
+//  - gScanBlockSums (binding 16): per-workgroup block sums for the multi-pass scan.
+
+#version 450
+
+const uint NUM_BANKS = 32u;
+#define CONFLICT_FREE_OFFSET(i) ((i) / NUM_BANKS)
+#define PADDED_INDEX(i) ((i) + CONFLICT_FREE_OFFSET(i))
+
+
+// Workgroup size for the scan kernel.
+// Must match the host-side dispatch and the other scan helper shaders.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Total number of cells (specialisation constant index 0).
+layout(constant_id = 0) const int numCells = 0;
+
+// Input counts and output offsets.
+layout(binding = 8) buffer CellCount  { uint gCellCount[];  };
+layout(binding = 9) buffer CellOffset { uint gCellOffset[]; };
+
+// Per-workgroup block sums written by this pass (size = ceil(numCells / (2*WG))).
+layout(binding = 16) buffer ScanBlockSums { uint gScanBlockSums[]; };
+
+shared uint sData[528]; // 512 + 16 padding (conflict-free)
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint wg    = gl_WorkGroupID.x;
+    const uint WG    = gl_WorkGroupSize.x;          // 256
+    const uint base  = wg * (2u * WG);
+    const uint i0    = base + tid;
+    const uint i1    = base + tid + WG;
+
+    // Load 2 values per thread (pad with 0 beyond numCells).
+    sData[PADDED_INDEX(tid)]      = (i0 < uint(numCells)) ? gCellCount[i0] : 0u;
+    sData[PADDED_INDEX(tid + WG)] = (i1 < uint(numCells)) ? gCellCount[i1] : 0u;
+    barrier();
+
+    // Up-sweep (reduce) phase.
+    for (uint stride = 1u; stride < 2u * WG; stride <<= 1u) {
+        uint idx = (tid + 1u) * stride * 2u - 1u;
+        if (idx < 2u * WG) {
+            sData[PADDED_INDEX(idx)] += sData[PADDED_INDEX(idx - stride)];
+        }
+        barrier();
+    }
+
+    // Write block sum (total count of this block).
+    if (tid == 0u) {
+        gScanBlockSums[wg] = sData[PADDED_INDEX(2u * WG - 1u)];
+        // Convert to exclusive scan by setting the last element to 0.
+        sData[PADDED_INDEX(2u * WG - 1u)] = 0u;
+    }
+    barrier();
+
+    // Down-sweep phase.
+    for (uint stride = WG; stride >= 1u; stride >>= 1u) {
+        uint idx = (tid + 1u) * stride * 2u - 1u;
+        if (idx < 2u * WG) {
+            uint t = sData[PADDED_INDEX(idx - stride)];
+            sData[PADDED_INDEX(idx - stride)] = sData[PADDED_INDEX(idx)];
+            sData[PADDED_INDEX(idx)] += t;
+        }
+        barrier();
+        if (stride == 1u) break; // avoid unsigned underflow
+    }
+
+    // Write partial exclusive offsets.
+    if (i0 < uint(numCells)) gCellOffset[i0] = sData[PADDED_INDEX(tid)];
+    if (i1 < uint(numCells)) gCellOffset[i1] = sData[PADDED_INDEX(tid + WG)];
+}

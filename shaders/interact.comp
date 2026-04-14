@@ -1,0 +1,556 @@
+// Author: Etienne Izoard (2356505)
+//
+// Compute particle interactions and integrate motion.
+//
+// Work distribution (compact work list):
+//   * prepare_chunks.comp builds:
+//       - gCellChunkOffset[cell] = exclusive prefix sum of per-cell output chunk counts
+//       - gChunkToCell[chunkId]  = lookup: chunkId -> cellId
+//       - gInteractDispatch      = vk::DispatchIndirectCommand (x = totalChunks)
+//   * interact.comp is dispatched indirectly with one workgroup per *output chunk*.
+//     Each workgroup updates up to OUT_WG (= workgroup size) particles from one cell.
+//
+// Neighbour search:
+//   We iterate a fixed 5x5x5 cell stencil around the current cell.
+//   For each neighbour cell, its particle range is processed in TILE_K-sized chunks
+//   staged through shared memory (positions + species). Velocity is fetched lazily
+//   only when needed for alignment.
+//
+// Forces:
+//   - Boids (cohesion/alignment/separation) with per-species behaviour
+//   - gravity (centre pull or mutual cell-based gravity)
+//   - optional 3D force-field noise (scaled by forceStrength)
+//   - subtle species-dependent swirl around Y
+//   - friction as a per-second decay
+//   - obstacle collision via a 3D SDF texture
+//   - boundary handling (bounce/wrap/soft) in the unit cube [0,1]^3
+//
+// The goal of the shared-memory staging is to reduce repeated global reads when many
+// particles in the same output chunk query the same neighbour cell (Lecture-A3 tiling mindset).
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Number of particles (specialisation constant index 1)
+layout(constant_id = 1) const int nParticles = 0;
+// Grid resolution (specialisation constant index 2)
+layout(constant_id = 2) const int gridDim = 16;
+
+// Push constant with simulation parameters (see project.h for details)
+layout(push_constant) uniform PushStruct {
+    mat4 mvp;
+    vec4 pos;
+    float dT;
+    float friction;
+    float forceStrength;
+    float gravity;
+    float cohWeight;
+    float alignWeight;
+    float sepWeight;
+    uint boundsMode;
+    float obstaclePadding;
+    float obstacleRestitution;
+    uint debugSdf;
+    uint pad0; // gravityMode (0 = centre pull, 1 = mutual cell gravity)
+    uint pad1;
+    uint pad2;
+    float gravitySoftening;
+    float gravityMaxAccel;
+    uint gravityCellRadius;
+    uint pad3;
+} p;
+
+// Sorted particle state
+layout(binding = 11) buffer SortedPos { vec4 gSortedPos[]; };
+layout(binding = 12) buffer SortedVel { vec4 gSortedVel[]; };
+layout(binding = 13) buffer SortedSpecies { uint gSortedSpecies[]; };
+
+// Per-cell counts and offsets
+layout(binding = 8) buffer CellCount { uint gCellCount[]; };
+layout(binding = 9) buffer CellOffset { uint gCellOffset[]; };
+layout(binding = 18) readonly buffer CellChunkOffset { uint gCellChunkOffset[]; };
+layout(binding = 20) readonly buffer ChunkToCell { uint gChunkToCell[]; };
+
+// Per-cell COM + mass (xyz = COM, w = mass/count) computed by cellcom.comp
+layout(binding = 15) buffer CellComMass { vec4 gCellComMass[]; };
+
+// 3D force field sampler
+layout(binding = 4) uniform sampler3D gForceFieldSampler;
+layout(binding = 14) uniform sampler3D gObstacleSdfSampler;
+
+// Species-dependent swirl strengths.  These values are tiny so that
+// swirl acts only as a subtle variation.  Swirl values are stored in a
+// vec4 for direct indexing by species ID.  We use even smaller values
+// than before to avoid overwhelming the Boids behaviour.  Adjust these
+// to change the handedness and magnitude of the subtle rotation for
+// each species.
+const vec4 swirlStrengths = vec4(0.02, -0.02, 0.02, -0.02);
+
+// -----------------------------------------------------------------------------
+// Tile + chunk shared-memory staging for neighbour reads (Lecture-A3 style).
+// IMPORTANT: Some GPUs expose only 32 KB of shared memory per workgroup.
+// We keep shared tiles small and only cache position + species (no velocity).
+// With MAX_TILE_K=512 this uses 512*(16+4)=10 KB shared memory, safely below 32 KB.
+// We keep the interact workgroup size capped to 256 in particles.cpp for portability/occupancy.
+const uint MAX_TILE_K = 512u;
+shared vec4 tilePos[MAX_TILE_K];
+shared uint tileSpecies[MAX_TILE_K];
+
+// Adaptive tiling threshold.
+// For very small neighbour cells, shared-memory staging + barriers can cost more than
+// direct global reads. We only use shared tiling when the neighbour cell has enough
+// particles to amortize that overhead.
+const uint SMALL_NEIGHBOR_THRESHOLD = 64u;
+
+// Precomputed 5x5x5 neighbour cell offsets (dx,dy,dz in [-2,2]).
+const ivec3 kNeighborOffsets5x5x5[125] = ivec3[](
+    ivec3(-2,-2,-2), ivec3(-1,-2,-2), ivec3(0,-2,-2), ivec3(1,-2,-2), ivec3(2,-2,-2),
+    ivec3(-2,-1,-2), ivec3(-1,-1,-2), ivec3(0,-1,-2), ivec3(1,-1,-2), ivec3(2,-1,-2),
+    ivec3(-2,0,-2), ivec3(-1,0,-2), ivec3(0,0,-2), ivec3(1,0,-2), ivec3(2,0,-2),
+    ivec3(-2,1,-2), ivec3(-1,1,-2), ivec3(0,1,-2), ivec3(1,1,-2), ivec3(2,1,-2),
+    ivec3(-2,2,-2), ivec3(-1,2,-2), ivec3(0,2,-2), ivec3(1,2,-2), ivec3(2,2,-2),
+    ivec3(-2,-2,-1), ivec3(-1,-2,-1), ivec3(0,-2,-1), ivec3(1,-2,-1), ivec3(2,-2,-1),
+    ivec3(-2,-1,-1), ivec3(-1,-1,-1), ivec3(0,-1,-1), ivec3(1,-1,-1), ivec3(2,-1,-1),
+    ivec3(-2,0,-1), ivec3(-1,0,-1), ivec3(0,0,-1), ivec3(1,0,-1), ivec3(2,0,-1),
+    ivec3(-2,1,-1), ivec3(-1,1,-1), ivec3(0,1,-1), ivec3(1,1,-1), ivec3(2,1,-1),
+    ivec3(-2,2,-1), ivec3(-1,2,-1), ivec3(0,2,-1), ivec3(1,2,-1), ivec3(2,2,-1),
+    ivec3(-2,-2,0), ivec3(-1,-2,0), ivec3(0,-2,0), ivec3(1,-2,0), ivec3(2,-2,0),
+    ivec3(-2,-1,0), ivec3(-1,-1,0), ivec3(0,-1,0), ivec3(1,-1,0), ivec3(2,-1,0),
+    ivec3(-2,0,0), ivec3(-1,0,0), ivec3(0,0,0), ivec3(1,0,0), ivec3(2,0,0),
+    ivec3(-2,1,0), ivec3(-1,1,0), ivec3(0,1,0), ivec3(1,1,0), ivec3(2,1,0),
+    ivec3(-2,2,0), ivec3(-1,2,0), ivec3(0,2,0), ivec3(1,2,0), ivec3(2,2,0),
+    ivec3(-2,-2,1), ivec3(-1,-2,1), ivec3(0,-2,1), ivec3(1,-2,1), ivec3(2,-2,1),
+    ivec3(-2,-1,1), ivec3(-1,-1,1), ivec3(0,-1,1), ivec3(1,-1,1), ivec3(2,-1,1),
+    ivec3(-2,0,1), ivec3(-1,0,1), ivec3(0,0,1), ivec3(1,0,1), ivec3(2,0,1),
+    ivec3(-2,1,1), ivec3(-1,1,1), ivec3(0,1,1), ivec3(1,1,1), ivec3(2,1,1),
+    ivec3(-2,2,1), ivec3(-1,2,1), ivec3(0,2,1), ivec3(1,2,1), ivec3(2,2,1),
+    ivec3(-2,-2,2), ivec3(-1,-2,2), ivec3(0,-2,2), ivec3(1,-2,2), ivec3(2,-2,2),
+    ivec3(-2,-1,2), ivec3(-1,-1,2), ivec3(0,-1,2), ivec3(1,-1,2), ivec3(2,-1,2),
+    ivec3(-2,0,2), ivec3(-1,0,2), ivec3(0,0,2), ivec3(1,0,2), ivec3(2,0,2),
+    ivec3(-2,1,2), ivec3(-1,1,2), ivec3(0,1,2), ivec3(1,1,2), ivec3(2,1,2),
+    ivec3(-2,2,2), ivec3(-1,2,2), ivec3(0,2,2), ivec3(1,2,2), ivec3(2,2,2)
+);
+
+// Noise flags (p.pad2)
+const uint NOISE_FLAG_NORMALIZE     = 1u << 0;
+const uint NOISE_FLAG_SPECIES_PHASE = 1u << 1;
+
+vec3 safeNormalize(vec3 v) {
+    float l2 = dot(v, v);
+    if (l2 > 1e-16) {
+        return v * inversesqrt(l2);
+    }
+    return vec3(0.0);
+}
+
+vec3 rotateY(vec3 v, float ang) {
+    float c = cos(ang);
+    float s = sin(ang);
+    return vec3(v.x * c - v.z * s, v.y, v.x * s + v.z * c);
+}
+
+
+ivec3 cellCoordFromId(uint id) {
+    uint gd = uint(gridDim);
+    uint x = id % gd;
+    uint y = (id / gd) % gd;
+    uint z = id / (gd * gd);
+    return ivec3(int(x), int(y), int(z));
+}
+
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint OUT_K = WG;
+    const uint TILE_K = MAX_TILE_K;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint chunkId = gl_WorkGroupID.x;
+
+    // Map chunkId -> cellId using the lookup table built by prepare_chunks.comp.
+    uint cellId = gChunkToCell[chunkId];
+    uint localChunk = chunkId - gCellChunkOffset[cellId];
+    // This workgroup maps to exactly one cell (but cells may have multiple chunks).
+    ivec3 cell = cellCoordFromId(cellId);
+    uint startCell = gCellOffset[cellId];
+    uint cellCount = gCellCount[cellId];
+    if (cellCount == 0u) {
+        return; // uniform, safe
+    }
+
+    float cellSize = 1.0 / float(gridDim);
+    float cohRadius = cellSize * 2.0;
+    float cohRadius2 = cohRadius * cohRadius;
+    float sepRadius = cellSize;
+    float sepRadius2 = sepRadius * sepRadius;
+    // Each workgroup updates exactly one OUT_K-sized chunk of this cell's particles.
+    uint baseOut = localChunk * OUT_K;
+    uint gid = startCell + baseOut + tid;
+    bool activeOut = (baseOut + tid) < cellCount;
+
+    vec3 pos = vec3(0.0);
+    vec3 vel = vec3(0.0);
+    uint species = 0u;
+    float posW = 0.0;
+    float velW = 0.0;
+
+    if (activeOut) {
+        vec4 p4 = gSortedPos[gid];
+        vec4 v4 = gSortedVel[gid];
+        pos = p4.xyz;
+        vel = v4.xyz;
+        posW = p4.w;
+        velW = v4.w;
+        species = gSortedSpecies[gid];
+    }
+
+// Boids accumulators
+        vec3 sumPos = vec3(0.0);
+        vec3 sumVel = vec3(0.0);
+        float count = 0.0;
+        vec3 sepForce = vec3(0.0);
+
+        // Neighbour search: iterate over a 5x5x5 stencil
+        // using a precomputed offset list. Each neighbour cell's particle range is
+        // processed in TILE_K-sized chunks staged through shared memory.
+        for (int n = 0; n < 125; ++n) {
+            ivec3 o = kNeighborOffsets5x5x5[n];
+            int cx = cell.x + o.x;
+            int cy = cell.y + o.y;
+            int cz = cell.z + o.z;
+            if (cx < 0 || cx >= gridDim || cy < 0 || cy >= gridDim || cz < 0 || cz >= gridDim) {
+                continue;
+            }
+
+            uint nCellId = uint((cz * gridDim + cy) * gridDim + cx);
+            uint start = gCellOffset[nCellId];
+            uint ccount = gCellCount[nCellId];
+
+            // Fast path: for very small neighbour cells, avoid shared-memory staging and barriers.
+            // This keeps the math identical but removes a lot of synchronization overhead.
+            if (ccount <= SMALL_NEIGHBOR_THRESHOLD) {
+                if (activeOut) {
+                    for (uint t = 0u; t < ccount; ++t) {
+                        uint j = start + t;
+                        if (j == gid) {
+                            continue;
+                        }
+
+                        vec3 posj = gSortedPos[j].xyz;
+                        vec3 diff = posj - pos;
+                        float dist2 = dot(diff, diff);
+                        if (dist2 < 1e-12) {
+                            continue;
+                        }
+
+                        if (dist2 < cohRadius2) {
+                            if (dist2 < sepRadius2) {
+                                float dist = sqrt(dist2);
+                                vec3 dir = (pos - posj) / dist;
+                                float w = 1.0 - dist / sepRadius;
+                                sepForce += dir * w;
+                            }
+
+                            // Cohesion and alignment act only on same-species neighbours.
+                            if (gSortedSpecies[j] == species) {
+                                sumPos += posj;
+                                sumVel += gSortedVel[j].xyz;
+                                count += 1.0;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Chunked neighbour loop: load TILE_K neighbours into shared memory.
+            // Coalesced "redundant but aligned" loads: each thread loads multiple entries spaced by WG.
+            // This reduces barrier count vs. TILE_K==WG without increasing total global loads.
+            for (uint chunkBase = 0u; chunkBase < ccount; chunkBase += TILE_K) {
+
+                uint tileCount = min(TILE_K, ccount - chunkBase);
+
+                // Cooperative load: pos + species only (velocity is fetched lazily only when needed).
+                for (uint t = tid; t < tileCount; t += WG) {
+                    uint j = start + chunkBase + t;
+                    tilePos[t] = gSortedPos[j];
+                    tileSpecies[t] = gSortedSpecies[j];
+                }
+
+                barrier();
+
+                if (activeOut) {
+                    // Tight loop uses shared tile* arrays (no global loads here).
+                    for (uint t = 0u; t < tileCount; ++t) {
+                        uint j = start + chunkBase + t;
+                        if (j == gid) {
+                            continue;
+                        }
+
+                        vec3 posj = tilePos[t].xyz;
+                        vec3 diff = posj - pos;
+                        float dist2 = dot(diff, diff);
+                        if (dist2 < 1e-12) {
+                            continue;
+                        }
+
+                        // Cohesion/alignment neighbourhood (radius = 2 cells).
+                        // Separation uses a smaller radius (1 cell) and is always contained inside this neighbourhood.
+                        if (dist2 < cohRadius2) {
+                            // Separation acts at very short range irrespective of species
+                            if (dist2 < sepRadius2) {
+                                float dist = sqrt(dist2);
+                                vec3 dir = (pos - posj) / dist;
+                                float w = 1.0 - dist / sepRadius;
+                                sepForce += dir * w;
+                            }
+
+                            // Cohesion and alignment act only on same-species neighbours
+                            if (tileSpecies[t] == species) {
+                                sumPos += posj;
+                                sumVel += gSortedVel[j].xyz;
+                                count += 1.0;
+                            }
+                        }
+                    }
+                }
+
+                barrier();
+            }
+        }
+
+        if (activeOut) {
+            // Compute boids steering
+            if (count > 0.5) {
+                vec3 targetPos = sumPos / count;
+                vec3 targetVel = sumVel / count;
+                vec3 coh = (targetPos - pos) * p.cohWeight;
+                vec3 align = (targetVel - vel) * p.alignWeight;
+                vel += (coh + align) * p.dT;
+            }
+            // Apply separation weight
+            vel += sepForce * p.sepWeight * p.dT;
+
+            // Noise options (volumetric force field): selectable behaviours.
+            // NOTE: Curl mode is expensive (6 additional 3D texture samples per particle).
+            uint noiseMode  = p.pad1;
+            uint noiseFlags = p.pad2;
+
+            if (noiseMode != 0u && p.forceStrength > 0.0) {
+                vec3 noiseVec = vec3(0.0);
+                vec3 field = texture(gForceFieldSampler, clamp(pos, vec3(0.0), vec3(1.0))).xyz;
+
+                bool doNormalize = (noiseFlags & NOISE_FLAG_NORMALIZE) != 0u;
+                bool doPhase     = (noiseFlags & NOISE_FLAG_SPECIES_PHASE) != 0u;
+
+                // Small per-species rotation around Y to create distinct streak patterns.
+                // Kept intentionally subtle so it doesn't overpower the main sim.
+                float phaseAng = 0.0;
+                if (doPhase) {
+                    float s = float(int(species & 3u));
+                    phaseAng = (s - 1.5) * 0.35;
+                }
+
+                if (noiseMode == 1u) {
+                    // 1 = Flow Force (raw field add)
+                    vec3 v = field;
+                    if (doPhase) v = rotateY(v, phaseAng);
+                    if (doNormalize) v = safeNormalize(v);
+                    noiseVec = v;
+                } else if (noiseMode == 2u) {
+                    // 2 = Planar flow force (suppresses vertical drift)
+                    vec3 v = field;
+                    if (doPhase) v = rotateY(v, phaseAng);
+                    v.y = 0.0;
+                    if (doNormalize) v = safeNormalize(v);
+                    noiseVec = v;
+                } else if (noiseMode == 3u) {
+                    // 3 = Curl Noise (divergence-free-ish): curl of vector potential A sampled from the texture.
+                    // Constant step for 128^3 field.
+                    float h = 1.0 / 128.0;
+                    float inv2h = 0.5 / h;
+
+                    vec3 dx = vec3(h, 0.0, 0.0);
+                    vec3 dy = vec3(0.0, h, 0.0);
+                    vec3 dz = vec3(0.0, 0.0, h);
+
+                    vec3 Apx = texture(gForceFieldSampler, clamp(pos + dx, vec3(0.0), vec3(1.0))).xyz;
+                    vec3 Amx = texture(gForceFieldSampler, clamp(pos - dx, vec3(0.0), vec3(1.0))).xyz;
+                    vec3 Apy = texture(gForceFieldSampler, clamp(pos + dy, vec3(0.0), vec3(1.0))).xyz;
+                    vec3 Amy = texture(gForceFieldSampler, clamp(pos - dy, vec3(0.0), vec3(1.0))).xyz;
+                    vec3 Apz = texture(gForceFieldSampler, clamp(pos + dz, vec3(0.0), vec3(1.0))).xyz;
+                    vec3 Amz = texture(gForceFieldSampler, clamp(pos - dz, vec3(0.0), vec3(1.0))).xyz;
+
+                    vec3 dA_dx = (Apx - Amx) * inv2h;
+                    vec3 dA_dy = (Apy - Amy) * inv2h;
+                    vec3 dA_dz = (Apz - Amz) * inv2h;
+
+                    vec3 curlA = vec3(
+                        dA_dy.z - dA_dz.y,
+                        dA_dz.x - dA_dx.z,
+                        dA_dx.y - dA_dy.x
+                    );
+
+                    // Scale down: derivatives grow with 1/h, so multiply by h to keep magnitudes comparable.
+                    curlA *= h;
+
+                    if (doPhase) curlA = rotateY(curlA, phaseAng);
+                    if (doNormalize) curlA = safeNormalize(curlA);
+
+                    // Clamp to keep it stable across fields.
+                    float clen = length(curlA);
+                    const float curlMax = 2.0;
+                    if (clen > curlMax) curlA *= (curlMax / clen);
+
+                    noiseVec = curlA;
+                } else if (noiseMode == 4u) {
+                    // 4 = Advect / Streamline: steer velocity toward the field direction.
+                    vec3 dir = field;
+                    if (doPhase) dir = rotateY(dir, phaseAng);
+                    dir = safeNormalize(dir);
+
+                    const float targetSpeed = 3.0;
+                    vec3 targetVel = dir * targetSpeed;
+
+                    // Strength acts as a blend rate; clamp to avoid overshoot.
+                    float k = clamp(p.forceStrength * p.dT, 0.0, 1.0);
+                    noiseVec = (targetVel - vel) * (k / max(p.dT, 1e-6));
+                }
+
+                // Apply noise contribution. For advect mode we already baked dt into the blend; for others it's a force.
+                if (noiseMode == 4u) {
+                    vel += noiseVec * p.dT;
+                } else {
+                    vel += noiseVec * (p.forceStrength * p.dT);
+                }
+            }
+
+            // Gravity:
+            //  gravityMode (p.pad0) selects the semantics:
+            //    0 = centre pull
+            //    1 = mutual gravity via per-cell COMs (cell radius limited for stable cost)
+            if (p.pad0 == 0u) {
+                vec3 toCentre = vec3(0.5, 0.5, 0.5) - pos;
+                vel += toCentre * p.gravity * p.dT;
+            } else {
+                // Mutual gravity approximation: treat each nearby cell as a point mass at its COM.
+                int R = int(min(p.gravityCellRadius, 4u));
+                float eps = max(p.gravitySoftening, 0.0);
+                float maxAcc = max(p.gravityMaxAccel, 0.0);
+
+                vec3 acc = vec3(0.0);
+                for (int dz = -R; dz <= R; ++dz) {
+                    int cz = cell.z + dz;
+                    if (cz < 0 || cz >= gridDim) continue;
+                    for (int dy = -R; dy <= R; ++dy) {
+                        int cy = cell.y + dy;
+                        if (cy < 0 || cy >= gridDim) continue;
+                        for (int dx = -R; dx <= R; ++dx) {
+                            int cx = cell.x + dx;
+                            if (cx < 0 || cx >= gridDim) continue;
+                            uint cid = uint((cz * gridDim + cy) * gridDim + cx);
+
+                            vec4 cm = gCellComMass[cid];
+                            float m = cm.w;
+                            if (m < 0.5) continue;
+
+                            vec3 d = cm.xyz - pos;
+                            float dist2 = dot(d, d) + eps;
+                            float invDist = inversesqrt(dist2);
+                            float invDist3 = invDist * invDist * invDist;
+                            acc += d * (m * invDist3);
+                        }
+                    }
+                }
+
+                float aLen = length(acc);
+                if (maxAcc > 0.0 && aLen > maxAcc) acc *= (maxAcc / aLen);
+                vel += acc * p.gravity * p.dT;
+            }
+
+            // Apply small species-dependent swirl around the Y axis
+            int s = int(species);
+            s = clamp(s, 0, 3);
+            float ang = swirlStrengths[s] * p.dT;
+            float c = cos(ang);
+            float ss = sin(ang);
+            float rx = vel.x * c - vel.z * ss;
+            float rz = vel.x * ss + vel.z * c;
+            vel.x = rx;
+            vel.z = rz;
+
+            // Friction: exponential decay per second
+            float f = pow(p.friction, p.dT);
+            vel *= f;
+
+            // Clamp speed to avoid numerical explosion
+            float maxSpeed = 5.0;
+            float speed = length(vel);
+            if (speed > maxSpeed) vel *= (maxSpeed / speed);
+
+            // Integrate position
+            pos += vel * p.dT;
+
+            // Obstacle collision via signed distance field (SDF). The SDF is defined in
+            // simulation space [0,1]^3. Container walls are handled separately by
+            // boundsMode below.
+            float sdf = texture(gObstacleSdfSampler, clamp(pos, vec3(0.0), vec3(1.0))).r;
+            float pad = p.obstaclePadding;
+            if (sdf < pad) {
+                float eps = 1.0 / 128.0;
+                vec3 px = vec3(eps, 0.0, 0.0);
+                vec3 py = vec3(0.0, eps, 0.0);
+                vec3 pz = vec3(0.0, 0.0, eps);
+
+                float sx1 = texture(gObstacleSdfSampler, clamp(pos + px, vec3(0.0), vec3(1.0))).r;
+                float sx0 = texture(gObstacleSdfSampler, clamp(pos - px, vec3(0.0), vec3(1.0))).r;
+                float sy1 = texture(gObstacleSdfSampler, clamp(pos + py, vec3(0.0), vec3(1.0))).r;
+                float sy0 = texture(gObstacleSdfSampler, clamp(pos - py, vec3(0.0), vec3(1.0))).r;
+                float sz1 = texture(gObstacleSdfSampler, clamp(pos + pz, vec3(0.0), vec3(1.0))).r;
+                float sz0 = texture(gObstacleSdfSampler, clamp(pos - pz, vec3(0.0), vec3(1.0))).r;
+
+                vec3 grad = vec3(sx1 - sx0, sy1 - sy0, sz1 - sz0);
+                vec3 nrm = normalize(grad + vec3(1e-6));
+
+                // Push out of obstacle
+                pos += nrm * (pad - sdf + 1e-4);
+
+                // Reflect velocity if moving into the surface
+                float vn = dot(vel, nrm);
+                if (vn < 0.0) {
+                    float e = clamp(p.obstacleRestitution, 0.0, 1.0);
+                    vel -= (1.0 + e) * vn * nrm;
+                }
+            }
+
+            // Boundary handling (consistent across shaders):
+            // 0 = bounce -> clamp to [0,1] and reflect the corresponding velocity component
+            // 1 = wrap   -> toroidal volume: wrap position into [0,1) without changing velocity
+            // 2 = soft   -> clamp to [0,1] and damp the corresponding velocity component (no reflection)
+            if (p.boundsMode == 0u) {
+                if (pos.x < 0.0) { pos.x = 0.0; vel.x = -vel.x; }
+                else if (pos.x > 1.0) { pos.x = 1.0; vel.x = -vel.x; }
+                if (pos.y < 0.0) { pos.y = 0.0; vel.y = -vel.y; }
+                else if (pos.y > 1.0) { pos.y = 1.0; vel.y = -vel.y; }
+                if (pos.z < 0.0) { pos.z = 0.0; vel.z = -vel.z; }
+                else if (pos.z > 1.0) { pos.z = 1.0; vel.z = -vel.z; }
+            } else if (p.boundsMode == 1u) {
+                if (pos.x < 0.0) pos.x += 1.0;
+                else if (pos.x >= 1.0) pos.x -= 1.0;
+                if (pos.y < 0.0) pos.y += 1.0;
+                else if (pos.y >= 1.0) pos.y -= 1.0;
+                if (pos.z < 0.0) pos.z += 1.0;
+                else if (pos.z >= 1.0) pos.z -= 1.0;
+            } else {
+                const float softDamp = 0.5;
+                if (pos.x < 0.0) { pos.x = 0.0; vel.x *= softDamp; }
+                else if (pos.x > 1.0) { pos.x = 1.0; vel.x *= softDamp; }
+                if (pos.y < 0.0) { pos.y = 0.0; vel.y *= softDamp; }
+                else if (pos.y > 1.0) { pos.y = 1.0; vel.y *= softDamp; }
+                if (pos.z < 0.0) { pos.z = 0.0; vel.z *= softDamp; }
+                else if (pos.z > 1.0) { pos.z = 1.0; vel.z *= softDamp; }
+            }
+
+            gSortedPos[gid] = vec4(pos, posW);
+            gSortedVel[gid] = vec4(vel, velW);
+        }
+}

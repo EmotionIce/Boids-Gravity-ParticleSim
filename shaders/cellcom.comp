@@ -1,0 +1,85 @@
+// Author: Etienne Izoard (2356505)
+//
+// Compute per-cell centre of mass (COM) for the spatial hash grid.
+//
+// Optimised version: one workgroup computes ONE cell.
+//  - Threads accumulate strided particle positions for that cell.
+//  - Partial sums are reduced in shared memory (tree reduction).
+//  - Thread 0 writes COM (xyz) and mass/count (w) to gCellComMass[cellId].
+//
+// Inputs:
+//  binding 8: gCellCount[cell]  = number of particles in the cell
+//  binding 9: gCellOffset[cell] = start index into gSortedPos for the cell
+//  binding 11: gSortedPos[]     = positions sorted by cell
+// Output:
+//  binding 15: gCellComMass[cell] = vec4(COM.xyz, mass)
+//
+// No global atomics are used.
+
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Specialisation constants:
+// 1 = numCells (gridDim^3)
+// 2 = gridDim (unused in this shader).
+layout(constant_id = 1) const int numCells = 0;
+layout(constant_id = 2) const int gridDim = 0;
+
+// Per-cell counts and offsets (inputs)
+layout(binding = 8) buffer CellCount  { uint gCellCount[]; };
+layout(binding = 9) buffer CellOffset { uint gCellOffset[]; };
+
+// Sorted particle positions (input)
+layout(binding = 11) buffer SortedPos { vec4 gSortedPos[]; };
+
+// Output: per-cell COM + mass (binding 15)
+layout(binding = 15) buffer CellComMass { vec4 gCellComMass[]; };
+
+// Shared scratch for reduction.
+// We keep this as a fixed upper bound to avoid relying on the specialised
+// local_size for array sizing. Host-side code should keep local_size_x <= 1024.
+shared vec4 sSum[1024];
+
+void main() {
+    // One workgroup computes one cell.
+    const uint cellId = gl_WorkGroupID.x;
+    if (cellId >= uint(numCells)) return;
+
+    const uint lid = gl_LocalInvocationID.x;
+    const uint WG  = gl_WorkGroupSize.x;
+
+    const uint start = gCellOffset[cellId];
+    const uint count = gCellCount[cellId];
+
+    // Empty cell: write zero and exit uniformly.
+    if (count == 0u) {
+        if (lid == 0u) gCellComMass[cellId] = vec4(0.0);
+        return;
+    }
+
+    // Strided accumulation in registers.
+    vec3 partial = vec3(0.0);
+    for (uint i = lid; i < count; i += WG) {
+        partial += gSortedPos[start + i].xyz;
+    }
+
+    // Store partial sums in shared memory, then reduce.
+    sSum[lid] = vec4(partial, 0.0);
+    barrier(); // after local summation
+
+    // Tree reduction (assumes WG is a power of two for best performance).
+    for (uint stride = WG >> 1u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            sSum[lid] += sSum[lid + stride];
+        }
+        barrier();
+        if (stride == 1u) break; // avoid unsigned underflow
+    }
+
+    if (lid == 0u) {
+        vec3 sum = sSum[0].xyz;
+        vec3 com = sum / float(count);
+        gCellComMass[cellId] = vec4(com, float(count));
+    }
+}

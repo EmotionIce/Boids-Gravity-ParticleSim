@@ -1,0 +1,63 @@
+// Author: Etienne Izoard (2356505)
+//
+// Reorder pre-pass: compute per-workgroup, per-cell particle counts.
+//
+// This is used to eliminate global atomics in reorder.comp.
+// Each workgroup processes a contiguous chunk of particles (same chunking as reorder.comp),
+// builds a shared-memory histogram over the grid cells and writes the counts to a scratch
+// buffer (binding 10). A follow-up scan pass (reorder_groupscan.comp) turns these counts
+// into per-workgroup offsets per cell.
+//
+// Note: This project uses GRID_DIM = 8 (512 cells). The shared histogram is sized accordingly.
+
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Specialisation constants
+layout(constant_id = 1) const int nParticles = 0; // total particle count
+layout(constant_id = 2) const int gridDim    = 8; // grid resolution per axis
+
+// Input particle positions
+layout(binding = 1) buffer PosLife { vec4 gPosLife[]; };
+
+// Scratch buffer (binding 10) layout:
+//  [0 .. numGroups*numCells)                : groupCounts[groupId*numCells + cellId]
+//  [numGroups*numCells .. 2*numGroups*numCells): groupOffsets (written by reorder_groupscan.comp)
+layout(binding = 10) buffer ReorderScratch { uint gReorderScratch[]; };
+
+const uint NUM_CELLS = 512u; // 8^3
+shared uint sCount[NUM_CELLS];
+
+uint computeCellId(vec3 p) {
+    // Clamp to [0,1) to avoid negative or out-of-range cell indices
+    p = clamp(p, vec3(0.0), vec3(1.0) - vec3(1e-6));
+    ivec3 c = ivec3(floor(p * float(gridDim)));
+    return uint((c.z * gridDim + c.y) * gridDim + c.x);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupSize.x;
+    uint groupId = gl_WorkGroupID.x;
+
+    // Zero shared histogram
+    for (uint i = lid; i < NUM_CELLS; i += wg) {
+        sCount[i] = 0u;
+    }
+    barrier();
+
+    // Count particles in this workgroup chunk
+    uint pid = groupId * wg + lid;
+    if (pid < uint(nParticles)) {
+        uint cellId = computeCellId(gPosLife[pid].xyz);
+        atomicAdd(sCount[cellId], 1u);
+    }
+    barrier();
+
+    // Write per-cell counts to scratch (one row per workgroup)
+    uint base = groupId * NUM_CELLS;
+    for (uint i = lid; i < NUM_CELLS; i += wg) {
+        gReorderScratch[base + i] = sCount[i];
+    }
+}
